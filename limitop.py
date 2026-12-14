@@ -11,7 +11,9 @@ Data sources
            falling back to the rate_limits snapshots Codex writes into
            ~/.codex/sessions/**/rollout-*.jsonl (works offline).
 
-Pure standard library. Keys: q quit · r refresh now · s toggle side-by-side/stacked
+Also shows CPU, RAM, disk and the top 5 applications (by CPU or memory).
+
+Pure standard library. Keys: q quit · r refresh now · s layout · m sort apps by CPU/memory
 """
 import argparse
 import base64
@@ -19,6 +21,7 @@ import curses
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -26,10 +29,11 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections import deque
 from datetime import datetime
 from pathlib import Path
 
-VERSION = "1.0"
+VERSION = "1.1"
 HOME = Path.home()
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local" / "state")) / "limitop"
 HIST_FILE = STATE_DIR / "history.jsonl"
@@ -593,6 +597,222 @@ def notify(kind, prov, s):
         pass
 
 
+# ───────────────────────────── system stats ─────────────────────────────
+#
+# CPU from cumulative tick counters (Mach host_statistics on macOS, /proc/stat on
+# Linux), RAM from vm_stat / /proc/meminfo, disk from the volume holding $HOME.
+# Per-app CPU is the change in each process's CPU time between two samples,
+# grouped by the outermost .app bundle (so Chrome's helpers count as Chrome).
+
+SYS_INTERVAL = 2.0
+CPU_HIST = 240
+
+_MACH = None
+
+
+def _run(cmd):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def cpu_ticks():
+    """(busy, total) cumulative CPU ticks across all cores, or None."""
+    global _MACH
+    if sys.platform == "darwin":
+        try:
+            if _MACH is None:
+                import ctypes
+                lib = ctypes.CDLL("/usr/lib/libSystem.dylib")
+                lib.mach_host_self.restype = ctypes.c_uint
+                _MACH = (ctypes, lib, lib.mach_host_self())
+            ctypes, lib, host = _MACH
+            info = (ctypes.c_uint * 4)()
+            cnt = ctypes.c_uint(4)
+            if lib.host_statistics(host, 3, info, ctypes.byref(cnt)) != 0:  # HOST_CPU_LOAD_INFO
+                return None
+            user, system, idle, nice = info
+            return user + system + nice, user + system + idle + nice
+        except (OSError, AttributeError):
+            return None
+    try:
+        with open("/proc/stat") as f:
+            v = [int(x) for x in f.readline().split()[1:]]
+        idle = v[3] + (v[4] if len(v) > 4 else 0)
+        return sum(v) - idle, sum(v)
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+_MEM_TOTAL = None
+
+
+def mem_info():
+    """dict(total, used, swap_total, swap_used) in bytes, or None."""
+    global _MEM_TOTAL
+    if sys.platform == "darwin":
+        if _MEM_TOTAL is None:
+            try:
+                _MEM_TOTAL = int(_run(["sysctl", "-n", "hw.memsize"]).strip())
+            except ValueError:
+                return None
+        out = _run(["vm_stat"])
+        m = re.search(r"page size of (\d+)", out)
+        if not m:
+            return None
+        page = int(m.group(1))
+        v = {}
+        for line in out.splitlines()[1:]:
+            k, _, n = line.partition(":")
+            n = n.strip().rstrip(".")
+            if n.isdigit():
+                v[k.strip().strip('"')] = int(n)
+        if "Anonymous pages" in v:
+            app = v["Anonymous pages"] - v.get("Pages purgeable", 0)
+        else:
+            app = (v.get("Pages active", 0) + v.get("Pages inactive", 0) + v.get("Pages speculative", 0)
+                   - v.get("File-backed pages", 0) - v.get("Pages purgeable", 0))
+        # same definition as Activity Monitor's "Memory Used": app + wired + compressed
+        used = (max(0, app) + v.get("Pages wired down", 0) + v.get("Pages occupied by compressor", 0)) * page
+        mult = {"K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40}
+        sw = {k: float(n) * mult[u] for k, n, u in
+              re.findall(r"(total|used) = ([\d.]+)([KMGT])", _run(["sysctl", "-n", "vm.swapusage"]))}
+        return dict(total=_MEM_TOTAL, used=min(used, _MEM_TOTAL),
+                    swap_total=sw.get("total", 0), swap_used=sw.get("used", 0))
+    try:
+        v = {}
+        with open("/proc/meminfo") as f:
+            for line in f:
+                k, _, n = line.partition(":")
+                v[k] = int(n.split()[0]) * 1024
+        total = v["MemTotal"]
+        avail = v.get("MemAvailable", v.get("MemFree", 0) + v.get("Cached", 0))
+        return dict(total=total, used=total - avail, swap_total=v.get("SwapTotal", 0),
+                    swap_used=v.get("SwapTotal", 0) - v.get("SwapFree", 0))
+    except (OSError, KeyError, ValueError, IndexError):
+        return None
+
+
+def disk_info():
+    try:
+        u = shutil.disk_usage(HOME)
+    except OSError:
+        return None
+    return dict(total=u.total, used=u.total - u.free, free=u.free)
+
+
+def boot_time():
+    if sys.platform == "darwin":
+        m = re.search(r"sec = (\d+)", _run(["sysctl", "-n", "kern.boottime"]))
+        return float(m.group(1)) if m else None
+    try:
+        with open("/proc/uptime") as f:
+            return time.time() - float(f.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def app_name(path):
+    i = path.find(".app/")
+    if i < 0 and path.endswith(".app"):
+        i = len(path) - 4
+    if i >= 0:
+        return path[:i].rsplit("/", 1)[-1]
+    return path.rstrip("/").rsplit("/", 1)[-1] or path
+
+
+def _cputime(s):
+    """ps TIME ('253:17.68', '1:02:03.45', '2-01:02:03') → seconds."""
+    days = 0
+    if "-" in s:
+        d, s = s.split("-", 1)
+        days = int(d)
+    secs = 0.0
+    for part in s.split(":"):
+        secs = secs * 60 + float(part)
+    return days * 86400 + secs
+
+
+def list_procs():
+    """[(pid, cpu_seconds, rss_bytes, app)]"""
+    out = []
+    if sys.platform == "darwin" or not os.path.isdir("/proc"):
+        for line in _run(["ps", "-Axo", "pid=,time=,rss=,comm="]).splitlines():
+            f = line.split(None, 3)
+            if len(f) < 4:
+                continue
+            try:
+                out.append((int(f[0]), _cputime(f[1]), int(f[2]) * 1024, app_name(f[3])))
+            except ValueError:
+                continue
+        return out
+    tck, pg = os.sysconf("SC_CLK_TCK"), os.sysconf("SC_PAGE_SIZE")
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        try:
+            with open(f"/proc/{d}/stat") as fh:
+                s = fh.read()
+            l, r = s.find("("), s.rfind(")")
+            f = s[r + 2:].split()
+            out.append((int(d), (int(f[11]) + int(f[12])) / tck, int(f[21]) * pg, s[l + 1:r]))
+        except (OSError, ValueError, IndexError):
+            continue
+    return out
+
+
+class SysSampler:
+    def __init__(self):
+        self.ncpu = os.cpu_count() or 1
+        self.boot = boot_time()
+        self.prev_cpu = None
+        self.prev_procs = None
+        self.prev_t = None
+        self.cpu = None
+        self.hist = deque(maxlen=CPU_HIST)
+
+    def sample(self):
+        now = time.time()
+        el = now - self.prev_t if self.prev_t else None
+        apps, cur = {}, {}
+        for pid, cs, rss, name in list_procs():
+            cur[pid] = cs
+            pct = 0.0
+            if el and self.prev_procs is not None:
+                d = cs - self.prev_procs.get(pid, 0.0)
+                pct = 100 * (d if d >= 0 else cs) / el
+            a = apps.setdefault(name, [0.0, 0, 0])
+            a[0] += pct
+            a[1] += rss
+            a[2] += 1
+        self.prev_procs, self.prev_t = cur, now
+        t = cpu_ticks()
+        if el:
+            cpu = None
+            if t and self.prev_cpu:
+                db, dt = t[0] - self.prev_cpu[0], t[1] - self.prev_cpu[1]
+                if dt > 0 and 0 <= db <= dt:
+                    cpu = 100 * db / dt
+            if cpu is None:  # no tick counters: fall back to the sum over processes
+                cpu = min(100.0, sum(a[0] for a in apps.values()) / self.ncpu)
+            self.cpu = cpu
+            self.hist.append(cpu)
+        self.prev_cpu = t
+        try:
+            load = os.getloadavg()
+        except OSError:
+            load = None
+        return dict(at=now, cpu=self.cpu, hist=list(self.hist), ncpu=self.ncpu, load=load,
+                    uptime=(now - self.boot) if self.boot else None, mem=mem_info(), disk=disk_info(),
+                    apps=[(n, a[0], a[1], a[2]) for n, a in apps.items()], measured=el is not None)
+
+
+def top_apps(sysd, sort, n):
+    k = 1 if sort == "cpu" else 2
+    return sorted(sysd.get("apps") or [], key=lambda a: (-a[k], -a[2 if k == 1 else 1]))[:n]
+
+
 # ───────────────────────────── demo data ─────────────────────────────
 
 def demo_snaps():
@@ -632,6 +852,19 @@ def demo_agents(now, t0):
     }
 
 
+def demo_sys(now):
+    G = 1 << 30
+    k = now * 0.5
+    hist = [max(2, min(98, 38 + 22 * math.sin((i + k) / 7) + 9 * math.sin((i + k) / 2.3)))
+            for i in range(CPU_HIST)]
+    return dict(at=now, cpu=hist[-1], hist=hist, ncpu=10, load=(3.12, 2.87, 2.40), uptime=12 * 86400 + 4 * 3600,
+                mem=dict(total=16 * G, used=11.4 * G, swap_total=3 * G, swap_used=1.2 * G),
+                disk=dict(total=460 * G, used=221 * G, free=239 * G), measured=True,
+                apps=[("Google Chrome", 42.1, 3.1 * G, 31), ("claude", 18.4, 0.6 * G, 3), ("Code", 12.7, 1.9 * G, 14),
+                      ("WindowServer", 9.8, 0.4 * G, 1), ("codex", 6.2, 0.3 * G, 2), ("Slack", 2.1, 0.9 * G, 6),
+                      ("Terminal", 1.4, 0.2 * G, 1)])
+
+
 # ───────────────────────────── monitor state ─────────────────────────────
 
 class Monitor:
@@ -649,6 +882,8 @@ class Monitor:
         self.agents = {"claude": [], "codex": []}
         self.events = []
         self._prev_states = None
+        self.sys = None
+        self.sampler = SysSampler()
         if args.demo:
             c, x, h = demo_snaps()
             self.claude["snap"], self.codex_api["snap"], self.hist = c, x, h
@@ -801,6 +1036,30 @@ class Monitor:
                 pass
             time.sleep(1)
 
+    # system stats
+    def sample_sys(self):
+        d = self.sampler.sample()
+        with self.lock:
+            self.sys = d
+
+    def sys_loop(self):
+        if self.args.demo or self.args.no_system:
+            return
+        first = True
+        while True:
+            try:
+                self.sample_sys()
+            except Exception:
+                pass
+            time.sleep(0.8 if first else SYS_INTERVAL)
+            first = False
+
+    def sys_view(self):
+        if self.args.demo:
+            return demo_sys(time.time())
+        with self.lock:
+            return self.sys
+
     def pop_events(self):
         with self.lock:
             ev, self.events = self.events, []
@@ -923,6 +1182,16 @@ def grad_style(frac):
 def wrap(text, width):
     import textwrap
     return textwrap.wrap(text, max(10, width)) or [""]
+
+
+def fmt_bytes(n):
+    if n is None:
+        return "?"
+    for unit, div in (("T", 1 << 40), ("G", 1 << 30), ("M", 1 << 20), ("K", 1 << 10)):
+        if n >= div:
+            v = n / div
+            return f"{v:.1f}{unit}" if v < 100 else f"{v:.0f}{unit}"
+    return f"{int(n)}B"
 
 
 def trunc(text, n):
@@ -1218,40 +1487,40 @@ def eff_window(w, now):
     return used, resets, None
 
 
-def draw_bar(cv, y, x, w, pct, marker_frac=None):
+def draw_bar(cv, y, x, w, pct, marker_frac=None, fill=None):
+    """Gradient bar (or a single `fill` style); optional even-pace marker."""
+    if w <= 0:
+        return
     filled = int(round(min(100, max(0, pct)) / 100 * w))
     mpos = None if marker_frac is None else min(w - 1, max(0, int(marker_frac * w)))
     for i in range(w):
         if i == mpos:
             cv.put(y, x + i, "┃", "marker")
         elif i < filled:
-            cv.put(y, x + i, "■", grad_style(i / max(1, w - 1)))
+            cv.put(y, x + i, "━", fill or grad_style(i / max(1, w - 1)))
         else:
-            cv.put(y, x + i, "■", "empty")
+            cv.put(y, x + i, "─", "empty")
 
 
 def pace_line(used, resets, secs, now):
+    """Short forecast, longest variant first: [(parts...), (shorter parts...)]."""
     if resets is None or secs is None:
-        return None
-    start = resets - secs
-    elapsed = min(secs, max(0, now - start))
-    remaining = resets - now
+        return []
+    elapsed = min(secs, max(0, now - (resets - secs)))
     ef = elapsed / secs
     if used >= 100:
-        return [("● LIMIT REACHED", "bad"), (f" · unlocks in {fmt_dur(remaining)}", "dim")]
+        return [[("● limit reached", "bad")]]
     if ef < 0.03 or elapsed < 60:
-        return [("● window just started", "dim")]
+        return [[("window just started", "faint")]]
     rate = used / elapsed
     proj = used / ef
-    diff = ef * 100 - used
     if proj > 100 and rate > 0:
         t_hit = (100 - used) / rate
-        return [("▲ ", "bad"), (f"on pace to hit limit in {fmt_short(t_hit)}", "bad"),
-                (f" · {fmt_short(remaining - t_hit)} before reset", "dim")]
+        return [[("▲ limit in ", "bad"), (fmt_short(t_hit), "bad"),
+                 (f" · {fmt_short(resets - now - t_hit)} early", "dim")],
+                [("▲ limit in ", "bad"), (fmt_short(t_hit), "bad")]]
     st = "ok" if proj < 80 else "warn"
-    arrow = "▼" if diff >= 0 else "▲"
-    word = "under" if diff >= 0 else "over"
-    return [(f"{arrow} {abs(diff):.0f}% {word} even pace", st), (f" · ~{proj:.0f}% at reset", "dim")]
+    return [[("on pace for ", "dim"), (f"~{proj:.0f}%", st)], [(f"~{proj:.0f}%", st)]]
 
 
 def sparkline(cv, y, x, w, pts, key, now, span=86400):
@@ -1292,7 +1561,7 @@ def panel_need(p, opts):
     logo, spark, gaps = opts
     snap = p["snap"]
     n = len(snap["windows"]) if snap else 0
-    body = (n * 4 + (max(0, n - 1) if gaps else 0)) if snap else 3
+    body = (n * 3 + (max(0, n - 1) if gaps else 0)) if snap else 3
     msgs = (2 if p["err"] else 0) + (len(snap["notes"]) if snap else 0)
     agents = ((LOGO_SIZES[logo][1] + 1) if logo else 2) if p["show_agents"] else 0
     return 3 + agents + body + msgs + (3 if spark else 0)
@@ -1311,7 +1580,7 @@ def draw_panel(cv, y, x, h, w, p, now, opts):
     kind = p["kind"]
     state = agg_state(p["agents"]) if p["show_agents"] else "off"
     plan = (snap or {}).get("plan") or ""
-    title = [(p["name"], p["style"])] + ([(plan, "dim")] if plan else [])
+    title = [(p["name"] + (f" · {plan}" if plan else ""), p["style"])]
     right = []
     if snap:
         age = now - snap["at"]
@@ -1341,10 +1610,11 @@ def draw_panel(cv, y, x, h, w, p, now, opts):
             cv.put(r + 1, ix, f"retrying in {fmt_short(p['next'] - now)} · press r to retry now", "faint")
         return
     for k, win in enumerate(snap["windows"]):
-        if r + 3 >= bottom:
+        if r + 2 >= bottom:
             break
         used, resets, note = eff_window(win, now)
-        cv.put(r, ix, win["label"].upper(), "title")
+        # label ··························· 63% used
+        cv.put(r, ix, trunc(win["label"], iw - 10), "title")
         cv.rput(r, ix + iw, " used", "dim")
         cv.rput(r, ix + iw - 5, f"{used:.0f}%", pct_style(used))
         r += 1
@@ -1353,22 +1623,25 @@ def draw_panel(cv, y, x, h, w, p, now, opts):
             mf = 1 - (resets - now) / win["secs"]
         draw_bar(cv, r, ix, iw, used, mf)
         r += 1
+        # resets in 2h 13m · 03:03 ·············· on pace for ~76%
         if resets is not None:
-            cv.put(r, ix, "resets in ", "dim")
             cd = fmt_dur(resets - now)
-            cv.put(r, ix + 10, cd, "count")
-            cv.put(r, ix + 10 + len(cd), f"  at {fmt_clock(resets)}", "dim")
+            left = [("resets in ", "dim"), (cd, "count"), (f" · {fmt_clock(resets)}", "faint")]
         else:
-            cv.put(r, ix, note, "dim")
-        cv.rput(r, ix + iw, f"{max(0, 100 - used):.0f}% left", pct_style(used))
-        r += 1
-        pl = pace_line(used, resets, win.get("secs"), now) if resets else None
-        if pl:
-            cx = ix
-            for text, st in pl:
-                text = text[: max(0, ix + iw - cx)]
-                cv.put(r, cx, text, st)
-                cx += len(text)
+            left = [(note, "dim")]
+        llen = sum(len(t) for t, _ in left)
+        cx = ix
+        for text, st in left:
+            cv.put(r, cx, trunc(text, ix + iw - cx), st)
+            cx += len(text)
+        for parts in pace_line(used, resets, win.get("secs"), now):
+            plen = sum(len(t) for t, _ in parts)
+            if llen + 3 + plen <= iw:
+                cx = ix + iw - plen
+                for text, st in parts:
+                    cv.put(r, cx, text, st)
+                    cx += len(text)
+                break
         r += 1
         if gaps and k < len(snap["windows"]) - 1:
             r += 1
@@ -1389,12 +1662,139 @@ def draw_panel(cv, y, x, h, w, p, now, opts):
         sparkline(cv, r + 1, ix, iw, p["hist"], "five_hour", now)
 
 
-def render(w, h, panels, now, layout="auto"):
+def spark_values(cv, y, x, w, vals):
+    """Right-aligned sparkline of 0..100 values, newest at the right."""
+    vals = list(vals)[-w:]
+    off = w - len(vals)
+    for i in range(off):
+        cv.put(y, x + i, "▁", "empty")
+    for i, v in enumerate(vals):
+        idx = min(8, max(1, int(round(v / 100 * 8))))
+        cv.put(y, x + off + i, SPARK[idx], grad_style(v / 100))
+
+
+def draw_meters(cv, y, x, w, rows, sd):
+    """CPU / MEM / DISK. Two rows each (bar + detail) when rows >= 6, else one row each."""
+    mem, disk, cpu = sd.get("mem"), sd.get("disk"), sd.get("cpu")
+    la = sd.get("load")
+    items = [("CPU", cpu, f"load {la[0]:.2f}" if la else "", None)]
+    if mem and mem.get("total"):
+        swap = f" · swap {fmt_bytes(mem['swap_used'])}" if mem.get("swap_total") else ""
+        items.append(("MEM", 100 * mem["used"] / mem["total"], f"{fmt_bytes(mem['used'])}/{fmt_bytes(mem['total'])}",
+                      f"{fmt_bytes(mem['used'])} of {fmt_bytes(mem['total'])}{swap}"))
+    else:
+        items.append(("MEM", None, "", "unavailable"))
+    if disk and disk.get("total"):
+        items.append(("DISK", 100 * disk["used"] / disk["total"],
+                      f"{fmt_bytes(disk['used'])}/{fmt_bytes(disk['total'])}",
+                      f"{fmt_bytes(disk['used'])} of {fmt_bytes(disk['total'])} · {fmt_bytes(disk['free'])} free"))
+    else:
+        items.append(("DISK", None, "", "unavailable"))
+    detail = rows >= 6
+    rw = 0 if detail else max(len(t) for _, _, t, _ in items) + 2
+    if not detail and w - 11 - rw < 8:
+        rw = 0
+    bw = w - 6 - 5 - rw
+    for i, (label, pct, short, long_) in enumerate(items):
+        yy = y + (2 * i if detail else i)
+        if i >= rows:
+            break
+        cv.put(yy, x, label, "title")
+        draw_bar(cv, yy, x + 6, bw, pct or 0)
+        cv.rput(yy, x + 6 + bw + 5, "  …" if pct is None else f"{pct:.0f}%",
+                "faint" if pct is None else pct_style(pct))
+        if rw:
+            cv.rput(yy, x + w, short, "dim")
+        if detail:
+            if label == "CPU":
+                if sd.get("hist"):
+                    spark_values(cv, yy + 1, x + 6, bw, sd["hist"])
+                else:
+                    cv.put(yy + 1, x + 6, "measuring…", "faint")
+            else:
+                cv.put(yy + 1, x + 6, trunc(long_, w - 6), "dim")
+
+
+def draw_apps(cv, y, x, w, rows, sd, sort):
+    """Top applications table: header row + up to rows-1 apps."""
+    if rows < 2 or w < 20:
+        return
+    apps = top_apps(sd, sort, rows - 1)
+    cw, mw = 7, 7
+    bar_w = 8 if w >= 48 else 0
+    nw = w - 2 - cw - mw - (bar_w + 2 if bar_w else 1)
+    cv.put(y, x, "TOP APPS", "title")
+    for col, label, right in (("cpu", "CPU", x + w - mw), ("mem", "MEM", x + w)):
+        on = sort == col
+        cv.rput(y, right, ("▾" if on else "") + label, "count" if on else "faint")
+    if nw >= 20:
+        cv.put(y, x + 9, "· m to sort", "faint")
+    if not apps:
+        cv.put(y + 1, x, "reading processes…", "faint")
+        return
+    k = 1 if sort == "cpu" else 2
+    top = max(a[k] for a in apps) or 1
+    for i, (name, cpu, rss, n) in enumerate(apps):
+        yy = y + 1 + i
+        cv.put(yy, x, str(i + 1), "faint")
+        cv.put(yy, x + 2, trunc(name, nw), "text")
+        if bar_w:
+            draw_bar(cv, yy, x + 2 + nw + 1, bar_w, 100 * (cpu if k == 1 else rss) / top,
+                     fill="x67" if k == 1 else "x97")
+        if sd.get("measured"):
+            cv.rput(yy, x + w - mw, f"{cpu:.1f}%", "bad" if cpu >= 100 else "warn" if cpu >= 50 else
+                    "text" if cpu >= 5 else "dim")
+        else:
+            cv.rput(yy, x + w - mw, "…", "faint")
+        cv.rput(yy, x + w, fmt_bytes(rss), "text" if rss >= 1 << 30 else "dim")
+
+
+def sys_height(w, h):
+    full = 8 if w - 4 >= 76 else 12
+    if h - 1 - full >= 22:
+        return full
+    if h - 1 - 5 >= 14:
+        return 5
+    return 0
+
+
+def draw_system(cv, y, x, h, w, sd, sort):
+    right = []
+    if sd:
+        bits = [f"{sd['ncpu']} cores"]
+        la = sd.get("load")
+        if la:
+            bits.append(f"load {la[0]:.2f} {la[1]:.2f} {la[2]:.2f}")
+        if sd.get("uptime"):
+            bits.append(f"up {fmt_short(sd['uptime'])}")
+        while bits and len(" · ".join(bits)) > w - 16:
+            bits.pop()
+        if bits:
+            right.append((" · ".join(bits), "dim"))
+    cv.box(y, x, h, w, [("System", "title")], right)
+    ix, iw, rows, top = x + 2, w - 4, h - 2, y + 1
+    if not sd:
+        cv.put(top, ix, "reading system stats…", "dim")
+        return
+    if iw >= 76:
+        lw = (iw - 3) // 2
+        draw_meters(cv, top, ix, lw, rows, sd)
+        for r in range(rows):
+            cv.put(top + r, ix + lw + 1, "│", "faint")
+        draw_apps(cv, top, ix + lw + 3, iw - lw - 3, rows, sd, sort)
+    else:
+        draw_meters(cv, top, ix, iw, min(3, rows), sd)
+        if rows > 4:
+            draw_apps(cv, top + 4, ix, iw, rows - 4, sd, sort)
+
+
+def render(w, h, panels, now, layout="auto", sysd=None, show_sys=False, sort="cpu", sys_h=None):
     cv = Canvas(w, h)
-    # header: title, alert banner, clock
+    # header: title · status ··· keys · clock
     cv.put(0, 1, "limitop", "claude")
     clock = datetime.fromtimestamp(now).strftime("%a %d %b  %H:%M:%S")
     cv.rput(0, w - 1, clock, "title")
+    status_end = 9
     waiting = [(p, s) for p in panels for s in p["agents"] if s["state"] == "waiting"]
     busy = sum(1 for p in panels for s in p["agents"] if s["state"] == "busy")
     if waiting:
@@ -1403,35 +1803,27 @@ def render(w, h, panels, now, layout="auto"):
             msg = f" ▲ {p['name']} needs input · {s['name']}" + (f" · {s['detail']}" if s["detail"] else "") + " "
         else:
             msg = f" ▲ {len(waiting)} agents need input: " + ", ".join(s["name"] for _, s in waiting) + " "
-        cv.put(0, 9, trunc(msg, w - 9 - len(clock) - 3), alert_style(now))
-    elif busy:
-        spin = SPIN["claude"][int(now * 10) % len(SPIN["claude"])]
-        cv.put(0, 9, f"{spin} {busy} agent{'s' if busy != 1 else ''} working", "dim")
+        msg = trunc(msg, w - 9 - len(clock) - 3)
+        cv.put(0, 9, msg, alert_style(now))
+        status_end = 9 + len(msg)
     else:
-        cv.put(0, 9, "· Claude & Codex usage limits", "dim")
-    # countdown strip
-    cx = 1
-    cv.put(1, cx, "next 5h reset ", "dim")
-    cx += 14
-    for p in panels:
-        snap = p["snap"]
-        for win in (snap or {}).get("windows", []):
-            if win["key"] != "five_hour":
-                continue
-            used, resets, _ = eff_window(win, now)
-            cv.put(1, cx, p["name"] + " ", p["style"])
-            cx += len(p["name"]) + 1
-            t = fmt_dur(resets - now) if resets else "idle"
-            cv.put(1, cx, t, "count")
-            cx += len(t)
-            s = f" ({used:.0f}%)"
-            cv.put(1, cx, s, pct_style(used))
-            cx += len(s) + 3
-    keys = "q quit  r refresh  s layout"
-    if cx + len(keys) + 2 < w:
-        cv.rput(1, w - 1, keys, "faint")
+        if busy:
+            spin = SPIN["claude"][int(now * 10) % len(SPIN["claude"])]
+            msg = f"{spin} {busy} agent{'s' if busy != 1 else ''} working"
+        else:
+            msg = "Claude & Codex limits"
+        cv.put(0, 9, msg, "dim")
+        status_end = 9 + len(msg)
+    keys = "q quit · r refresh · s layout" + (" · m sort" if show_sys else "")
+    if status_end + len(keys) + len(clock) + 6 <= w:
+        cv.rput(0, w - len(clock) - 4, keys, "faint")
 
-    top = 2
+    top = 1
+    if show_sys:
+        sh = sys_h if sys_h is not None else sys_height(w, h)
+        if sh:
+            draw_system(cv, top, 0, sh, w, sysd, sort)
+            top += sh
     avail = h - top
     if not panels:
         return cv
@@ -1506,6 +1898,8 @@ def curses_main(stdscr, mon, args):
 
     layouts = ["auto", "side", "stack"]
     li = 0
+    sort = "cpu"
+    show_sys = not args.no_system
     while True:
         for kind, prov, s in mon.pop_events():
             if kind == "waiting" and not args.no_bell:
@@ -1513,7 +1907,7 @@ def curses_main(stdscr, mon, args):
             if args.notify:
                 notify(kind, prov, s)
         h, w = stdscr.getmaxyx()
-        cv = render(w, h, mon.view(), time.time(), layouts[li])
+        cv = render(w, h, mon.view(), time.time(), layouts[li], mon.sys_view(), show_sys, sort)
         stdscr.erase()
         for y, row in enumerate(cv.cells):
             x = 0
@@ -1539,6 +1933,8 @@ def curses_main(stdscr, mon, args):
             mon.refresh_now()
         if ch in (ord("s"), ord("S")):
             li = (li + 1) % len(layouts)
+        if ch in (ord("m"), ord("M")):
+            sort = "mem" if sort == "cpu" else "cpu"
 
 
 def main():
@@ -1548,6 +1944,7 @@ def main():
     ap.add_argument("--no-claude", action="store_true", help="hide Claude")
     ap.add_argument("--no-codex", action="store_true", help="hide Codex")
     ap.add_argument("--no-agents", action="store_true", help="hide the logos / live agent status")
+    ap.add_argument("--no-system", action="store_true", help="hide the CPU / RAM / disk / top apps panel")
     ap.add_argument("--no-bell", action="store_true", help="don't ring the terminal bell when an agent needs input")
     ap.add_argument("--notify", action="store_true",
                     help="desktop notification when an agent needs input or finishes")
@@ -1573,21 +1970,35 @@ def main():
                     mon._poll_api(mon.codex_api, "codex", fetch_codex_api, args.codex_interval, "codex")
             if args.once and not args.no_codex:
                 mon._backfill()
+            if not args.no_system:
+                mon.sample_sys()
+                time.sleep(0.5)
+                mon.sample_sys()
         views = mon.view()
+        sysd = None if args.no_system else mon.sys_view()
         if args.json:
-            print(json.dumps([{k: v[k] for k in ("name", "snap", "err", "agents")} for v in views], indent=2))
+            out = [{k: v[k] for k in ("name", "snap", "err", "agents")} for v in views]
+            if sysd:
+                out = dict(usage=out, system=dict(
+                    cpu_percent=sysd["cpu"], cores=sysd["ncpu"], load=sysd["load"], uptime=sysd["uptime"],
+                    memory=sysd["mem"], disk=sysd["disk"],
+                    top_apps=[dict(name=n, cpu_percent=round(c, 1), rss=r, processes=k)
+                              for n, c, r, k in top_apps(sysd, "cpu", 5)]))
+            print(json.dumps(out, indent=2))
             return
         size = os.get_terminal_size() if sys.stdout.isatty() else os.terminal_size((110, 30))
         w = args.width or size.columns
         if w >= 100:
-            hgt = max(panel_need(p, OPTS[0]) for p in views) + 2
+            hgt = max(panel_need(p, OPTS[0]) for p in views) + 1
         else:
-            hgt = sum(panel_need(p, OPTS[0]) for p in views) + 2
-        print(to_ansi(render(w, hgt, views, time.time())))
+            hgt = sum(panel_need(p, OPTS[0]) for p in views) + 1
+        sh = (8 if w - 4 >= 76 else 12) if sysd else 0
+        print(to_ansi(render(w, hgt + sh, views, time.time(), sysd=sysd, show_sys=bool(sysd), sys_h=sh)))
         return
 
     threading.Thread(target=mon.run, daemon=True).start()
     threading.Thread(target=mon.agent_loop, daemon=True).start()
+    threading.Thread(target=mon.sys_loop, daemon=True).start()
     os.environ.setdefault("ESCDELAY", "25")
     try:
         curses.wrapper(curses_main, mon, args)

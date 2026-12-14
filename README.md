@@ -13,6 +13,9 @@ A btop/htop-style terminal monitor for **Claude Code** and **Codex** usage limit
   - **your turn**: the logo lights up steady and the Codex prompt cursor blinks
   - **idle / not running**: the logo dims
 - A list of every live session, with what it's doing and for how long
+- **System panel**: CPU (with a history sparkline), RAM (+ swap), disk, load average, uptime and the
+  **top 5 applications** by CPU or memory. Helper processes are counted under their app, so all of
+  Chrome's renderers count as one "Google Chrome"
 - Single file, Python 3.9+ standard library only
 
 ## Install
@@ -30,6 +33,7 @@ limitop
 | `q` | quit |
 | `r` | refresh now |
 | `s` | cycle layout (auto / side-by-side / stacked) |
+| `m` | sort top apps by CPU / memory |
 
 ## Where the data comes from
 
@@ -40,6 +44,8 @@ Agent status comes from local files only:
 
 - **Claude** — the live session registry Claude Code keeps in `~/.claude/sessions/<pid>.json` (`busy` / `waiting` / `idle`, plus the reason it's waiting).
 - **Codex** — the tail of recent session logs: a turn that started and hasn't completed is *working*; a tool call with no result for 8s+ is shown as *waiting* (usually an approval prompt, but a long-running command looks the same).
+
+System stats are read locally: CPU from the kernel's tick counters (Mach `host_statistics` on macOS, `/proc/stat` on Linux), RAM from `vm_stat` (the same "Memory Used" Activity Monitor shows) or `/proc/meminfo`, disk from the volume that holds your home folder, and per-app CPU from the change in each process's CPU time between samples (every 2s). App CPU is per core, like Activity Monitor, so it can go above 100%.
 
 Credentials are read at runtime and sent only to their own provider. Nothing is stored except usage percentages, kept in `~/.local/state/limitop/` for the history sparkline.
 
@@ -52,12 +58,14 @@ These are undocumented endpoints and may change without notice.
 --codex-interval N    seconds between Codex polls (default 60)
 --no-claude / --no-codex
 --no-agents           hide the logos / live agent status
+--no-system           hide the CPU / RAM / disk / top apps panel
 --no-bell             don't ring the bell when an agent needs input
 --notify              desktop notification when an agent needs input or finishes
 --codex-logs-only     read Codex limits from session logs only
 --offline             no network; Codex logs + cached data
 --once                print one snapshot and exit
---json                print current data as JSON
+--json                print current data as JSON ({"usage": [...], "system": {...}};
+                      a plain usage list with --no-system)
 --demo                fake data that cycles through every agent state
 ```
 
